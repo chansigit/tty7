@@ -66,6 +66,13 @@ pub trait CredentialStore: Send + Sync {
     fn delete_key_passphrase(&self, key_sha512_hex: &str) -> CredentialResult<()> {
         self.delete(SERVICE_KEY_PASSPHRASE, key_sha512_hex)
     }
+
+    /// The user's triggers, which answer a server's login questions. They are
+    /// handed out with the other secrets so that a spec built to carry none
+    /// carries none of these either.
+    fn auth_answers(&self) -> Vec<crate::daemon::protocol::AuthAnswer> {
+        Vec::new()
+    }
 }
 
 #[derive(Debug, Default, Clone, Copy)]
@@ -97,6 +104,10 @@ impl CredentialStore for OsCredentialStore {
             Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
             Err(e) => Err(CredentialError::Backend(e.to_string())),
         }
+    }
+
+    fn auth_answers(&self) -> Vec<crate::daemon::protocol::AuthAnswer> {
+        crate::terminal::trigger::current_auth_answers()
     }
 }
 

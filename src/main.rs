@@ -804,6 +804,13 @@ fn main() {
         #[cfg(target_os = "macos")]
         set_dock_icon_for_bare_binary();
         crate::ui::i18n::set_locale(&gui_language);
+        // SSH logins read the triggers from outside gpui, so mirror them on
+        // every config change, however it was made.
+        crate::terminal::trigger::set_auth_answers(&config.triggers);
+        cx.observe_global::<Config>(|cx| {
+            crate::terminal::trigger::set_auth_answers(&cx.global::<Config>().triggers);
+        })
+        .detach();
         // The load above is reused rather than re-read: reading the same
         // file twice at launch would report the same failure twice.
         cx.set_global(config);

@@ -344,7 +344,13 @@ pub(crate) fn resolve_persisted_ssh_spec(
             &OsCredentialStore,
             cfg.verify_host_keys,
         )),
-        None => spec,
+        // A session dialled by hand has no profile to rebuild from, and it
+        // was saved without its secrets.
+        None => {
+            let mut spec = spec;
+            spec.auth_answers = OsCredentialStore.auth_answers();
+            spec
+        }
     }
 }
 
@@ -435,6 +441,7 @@ fn build_spec_inner(
         agent_forward: profile.agent_forward,
         password,
         key_passphrases: (!key_passphrases.is_empty()).then_some(key_passphrases),
+        auth_answers: store.auth_answers(),
         proxy: map_proxy(profile),
         jump,
         forwards: profile.forwards.iter().map(map_forward).collect(),

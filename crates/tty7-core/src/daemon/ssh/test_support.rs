@@ -314,6 +314,7 @@ pub(crate) fn base_spec() -> NativeSshSpec {
         agent_forward: false,
         password: None,
         key_passphrases: None,
+        auth_answers: Vec::new(),
         proxy: SshProxy::None,
         jump: None,
         forwards: vec![],
@@ -417,48 +418,56 @@ pub(crate) struct PasswordFake {
     counts: Arc<AuthCounts>,
 }
 
+/// A client handle parked on `handler`'s server, nothing authenticated yet.
+async fn park_client<H>(handler: H) -> (russh::client::Handle<ClientHandler>, NativeSshSpec)
+where
+    H: server::Handler<Error = russh::Error> + Send + 'static,
+{
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind a loopback port");
+    let addr = listener.local_addr().expect("bound address");
+
+    let mut config = server::Config::default();
+    config.inactivity_timeout = None;
+    // Rejections are deliberately slow in the default config, and these
+    // tests walk through several.
+    config.auth_rejection_time = Duration::from_millis(0);
+    config.auth_rejection_time_initial = Some(Duration::from_millis(0));
+    config
+        .keys
+        .push(PrivateKey::from(Ed25519Keypair::from_seed(&[9; 32])));
+    tokio::spawn(async move {
+        let (socket, _) = listener.accept().await.expect("accept the test client");
+        let running = server::run_stream(Arc::new(config), socket, handler)
+            .await
+            .expect("server handshake");
+        let _ = running.await;
+    });
+
+    let spec = spec_for(addr.port());
+    let handler = ClientHandler {
+        host: spec.host.clone(),
+        port: spec.port,
+        verify_host_keys: false,
+        skip_banner: true,
+        broker: PromptBroker::new(Box::new(|_| true)),
+        remote_forwards: RemoteForwardTable::default(),
+    };
+    let handle = russh::client::connect(Arc::new(russh::client::Config::default()), addr, handler)
+        .await
+        .expect("client handshake");
+    (handle, spec)
+}
+
 impl PasswordFake {
     pub(crate) async fn connect(secret: &str) -> PasswordFake {
         let counts = Arc::new(AuthCounts::default());
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
-            .await
-            .expect("bind a loopback port");
-        let addr = listener.local_addr().expect("bound address");
-
-        let mut config = server::Config::default();
-        config.inactivity_timeout = None;
-        // Rejections are deliberately slow in the default config, and these
-        // tests walk through several.
-        config.auth_rejection_time = Duration::from_millis(0);
-        config.auth_rejection_time_initial = Some(Duration::from_millis(0));
-        config
-            .keys
-            .push(PrivateKey::from(Ed25519Keypair::from_seed(&[9; 32])));
-        let handler = PasswordSshd {
+        let (handle, spec) = park_client(PasswordSshd {
             secret: secret.to_string(),
             counts: Arc::clone(&counts),
-        };
-        tokio::spawn(async move {
-            let (socket, _) = listener.accept().await.expect("accept the test client");
-            let running = server::run_stream(Arc::new(config), socket, handler)
-                .await
-                .expect("server handshake");
-            let _ = running.await;
-        });
-
-        let spec = spec_for(addr.port());
-        let handler = ClientHandler {
-            host: spec.host.clone(),
-            port: spec.port,
-            verify_host_keys: false,
-            skip_banner: true,
-            broker: PromptBroker::new(Box::new(|_| true)),
-            remote_forwards: RemoteForwardTable::default(),
-        };
-        let handle =
-            russh::client::connect(Arc::new(russh::client::Config::default()), addr, handler)
-                .await
-                .expect("client handshake");
+        })
+        .await;
         PasswordFake {
             handle,
             spec,
@@ -473,5 +482,103 @@ impl PasswordFake {
 
     pub(crate) fn kbdint_attempts(&self) -> usize {
         self.counts.kbdint.load(Ordering::SeqCst)
+    }
+}
+
+/// What the second factor asks, as `pam_duo` words it: a menu, then the
+/// question on a line of its own.
+pub(crate) const DUO_PROMPT: &str = "Duo two-factor login for deploy\n\n\
+Enter a passcode or select one of the following options:\n\n \
+1. Duo Push to XXX-XXX-0000\n\nPasscode or option (1-1): ";
+
+/// A server that only speaks `keyboard-interactive`: a password first, then a
+/// second factor that wants the option `1`. A wrong answer to either ends the
+/// request, the way OpenSSH ends one.
+struct TwoFactorSshd {
+    secret: String,
+    password_ok: bool,
+    answers: Arc<std::sync::Mutex<Vec<String>>>,
+}
+
+impl server::Handler for TwoFactorSshd {
+    type Error = russh::Error;
+
+    async fn auth_none(&mut self, _user: &str) -> Result<Auth, Self::Error> {
+        Ok(Self::reject())
+    }
+
+    async fn auth_keyboard_interactive<'a>(
+        &'a mut self,
+        _user: &str,
+        _submethods: &str,
+        response: Option<russh::server::Response<'a>>,
+    ) -> Result<Auth, Self::Error> {
+        let Some(response) = response else {
+            self.password_ok = false;
+            return Ok(Auth::Partial {
+                name: "".into(),
+                instructions: "".into(),
+                prompts: vec![("(deploy@login) Password: ".into(), false)].into(),
+            });
+        };
+        let answer = response
+            .map(|b| String::from_utf8_lossy(&b).into_owned())
+            .next()
+            .unwrap_or_default();
+        self.answers.lock().unwrap().push(answer.clone());
+        if !self.password_ok {
+            if answer != self.secret {
+                return Ok(Self::reject());
+            }
+            self.password_ok = true;
+            return Ok(Auth::Partial {
+                name: "".into(),
+                instructions: "".into(),
+                prompts: vec![(DUO_PROMPT.into(), true)].into(),
+            });
+        }
+        match answer.as_str() {
+            "1" => Ok(Auth::Accept),
+            _ => Ok(Self::reject()),
+        }
+    }
+}
+
+impl TwoFactorSshd {
+    fn reject() -> Auth {
+        Auth::Reject {
+            proceed_with_methods: Some(russh::MethodSet::from(
+                &[russh::MethodKind::KeyboardInteractive][..],
+            )),
+            partial_success: false,
+        }
+    }
+}
+
+/// A client parked on a [`TwoFactorSshd`], plus every answer it was sent.
+pub(crate) struct TwoFactorFake {
+    pub(crate) handle: russh::client::Handle<ClientHandler>,
+    pub(crate) spec: NativeSshSpec,
+    answers: Arc<std::sync::Mutex<Vec<String>>>,
+}
+
+impl TwoFactorFake {
+    pub(crate) async fn connect(secret: &str) -> TwoFactorFake {
+        let answers = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let (handle, spec) = park_client(TwoFactorSshd {
+            secret: secret.to_string(),
+            password_ok: false,
+            answers: Arc::clone(&answers),
+        })
+        .await;
+        TwoFactorFake {
+            handle,
+            spec,
+            answers,
+        }
+    }
+
+    pub(crate) fn answers(&self) -> Vec<String> {
+        self.answers.lock().unwrap().clone()
     }
 }

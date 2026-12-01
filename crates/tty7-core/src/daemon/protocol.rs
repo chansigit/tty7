@@ -622,6 +622,14 @@ fn default_true() -> bool {
     true
 }
 
+/// One trigger as the login path uses it: answer `text` to a question whose
+/// last line matches `regex`.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AuthAnswer {
+    pub regex: String,
+    pub text: String,
+}
+
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NativeSshSpec {
     pub host: String,
@@ -638,6 +646,11 @@ pub struct NativeSshSpec {
     pub password: Option<String>,
     #[serde(default)]
     pub key_passphrases: Option<std::collections::HashMap<String, String>>,
+    /// The user's triggers, so the questions a server asks while logging in
+    /// can be answered the way the same text would be at a shell prompt. A
+    /// secret like the two above: never persisted, never printed.
+    #[serde(default)]
+    pub auth_answers: Vec<AuthAnswer>,
 
     #[serde(default)]
     pub proxy: SshProxy,
@@ -714,6 +727,7 @@ impl NativeSshSpec {
         NativeSshSpec {
             password: None,
             key_passphrases: None,
+            auth_answers: Vec::new(),
             jump: self.jump.as_ref().map(|j| Box::new(j.without_secrets())),
             ..self.clone()
         }
@@ -734,6 +748,7 @@ impl std::fmt::Debug for NativeSshSpec {
                 "key_passphrases",
                 &self.key_passphrases.as_ref().map(|m| m.len()),
             )
+            .field("auth_answers", &self.auth_answers.len())
             .field("proxy", &self.proxy)
             .field("jump", &self.jump)
             .field("forwards", &self.forwards)
@@ -2514,6 +2529,10 @@ mod tests {
             agent_forward: true,
             password: Some("hunter2".into()),
             key_passphrases: Some(passphrases),
+            auth_answers: vec![AuthAnswer {
+                regex: "Passcode: $".into(),
+                text: "trigsecret".into(),
+            }],
             proxy: SshProxy::Socks {
                 host: "127.0.0.1".into(),
                 port: 1080,
@@ -2527,6 +2546,7 @@ mod tests {
                 agent_forward: false,
                 password: Some("jumppass".into()),
                 key_passphrases: None,
+                auth_answers: Vec::new(),
                 proxy: SshProxy::None,
                 jump: None,
                 forwards: vec![],
@@ -2599,6 +2619,7 @@ mod tests {
         assert!(!dbg.contains("hunter2"), "password leaked: {dbg}");
         assert!(!dbg.contains("topsecret"), "passphrase leaked: {dbg}");
         assert!(!dbg.contains("jumppass"), "jump password leaked: {dbg}");
+        assert!(!dbg.contains("trigsecret"), "trigger text leaked: {dbg}");
         assert!(dbg.contains("<redacted>"));
 
         assert_eq!(
@@ -2616,6 +2637,7 @@ mod tests {
         let clean = sample_native_spec().without_secrets();
         assert_eq!(clean.password, None);
         assert!(clean.key_passphrases.is_none());
+        assert!(clean.auth_answers.is_empty());
         assert_eq!(clean.jump.as_ref().unwrap().password, None);
         assert_eq!(clean.host, "example.com");
         assert_eq!(clean.login_script, vec!["tmux attach".to_string()]);

@@ -14,6 +14,7 @@ use alacritty_terminal::term::{Term, TermMode};
 use regex::Regex;
 
 use crate::core::config::Trigger;
+use crate::daemon::protocol::AuthAnswer;
 
 /// The compiled triggers of the current config, shared between the pane (which
 /// swaps it on a config change) and its reader thread.
@@ -49,6 +50,29 @@ impl TriggerSet {
     pub fn is_empty(&self) -> bool {
         self.rules.is_empty()
     }
+}
+
+static AUTH_ANSWERS: RwLock<Vec<AuthAnswer>> = RwLock::new(Vec::new());
+
+/// Keep the enabled triggers where an SSH connection about to be made can
+/// find them. The questions a server asks before there is a shell are never
+/// drawn in a pane, so the connection answers them itself.
+pub fn set_auth_answers(triggers: &[Trigger]) {
+    let answers = triggers
+        .iter()
+        .filter(|t| t.enabled && !t.regex.is_empty())
+        .map(|t| AuthAnswer {
+            regex: t.regex.clone(),
+            text: t.text.clone(),
+        })
+        .collect();
+    if let Ok(mut current) = AUTH_ANSWERS.write() {
+        *current = answers;
+    }
+}
+
+pub fn current_auth_answers() -> Vec<AuthAnswer> {
+    AUTH_ANSWERS.read().map(|a| a.clone()).unwrap_or_default()
 }
 
 /// Swap in the triggers of a new config.
@@ -218,6 +242,22 @@ mod tests {
         let mut m = Matcher::new(TriggerSet::shared(triggers));
         assert_eq!(m.active(), triggers.iter().any(|t| t.enabled));
         m
+    }
+
+    #[test]
+    fn an_ssh_login_is_handed_the_enabled_triggers_and_a_secretless_one_none() {
+        use crate::core::keychain::{CredentialStore as _, NoCredentials, OsCredentialStore};
+        let off = Trigger {
+            enabled: false,
+            ..trigger("Token: $", "nope")
+        };
+        set_auth_answers(&[trigger("Password: $", "hunter2\r"), off, trigger("", "x")]);
+
+        let answers = OsCredentialStore.auth_answers();
+        assert_eq!(answers.len(), 1);
+        assert_eq!(answers[0].regex, "Password: $");
+        assert_eq!(answers[0].text, "hunter2\r");
+        assert!(NoCredentials.auth_answers().is_empty());
     }
 
     #[test]

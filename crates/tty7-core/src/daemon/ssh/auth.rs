@@ -10,7 +10,9 @@ use russh::keys::{Algorithm, HashAlg, PrivateKeyWithHashAlg, PublicKey};
 use russh::{GssapiAuthenticator, GssapiStep};
 use russh::{MethodKind, MethodSet};
 
-use crate::daemon::protocol::{AuthPromptKind, AuthResponse, KiPrompt, NativeSshSpec, SshAuthMode};
+use crate::daemon::protocol::{
+    AuthAnswer, AuthPromptKind, AuthResponse, KiPrompt, NativeSshSpec, SshAuthMode,
+};
 
 use super::broker::PromptBroker;
 use super::handler::ClientHandler;
@@ -35,6 +37,7 @@ pub async fn authenticate(
 
     let mut last_reason: Option<String> = None;
     let mut attempted = false;
+    let mut auto = AutoAnswers::new(&spec.auth_answers);
 
     for family in method_order(spec.auth_mode) {
         if !remaining.is_empty() && !remaining.contains(&family) {
@@ -43,8 +46,10 @@ pub async fn authenticate(
         let outcome = match family {
             MethodKind::GssapiWithMic => try_gssapi(handle, spec).await,
             MethodKind::PublicKey => try_publickeys(handle, spec, broker).await,
-            MethodKind::KeyboardInteractive => try_keyboard_interactive(handle, spec, broker).await,
-            MethodKind::Password => try_password(handle, spec, broker).await,
+            MethodKind::KeyboardInteractive => {
+                try_keyboard_interactive(handle, spec, broker, &mut auto).await
+            }
+            MethodKind::Password => try_password(handle, spec, broker, &mut auto).await,
             _ => Outcome::Skipped,
         };
         match outcome {
@@ -956,9 +961,16 @@ async fn try_password(
     handle: &mut Handle<ClientHandler>,
     spec: &NativeSshSpec,
     broker: &Arc<PromptBroker>,
+    auto: &mut AutoAnswers,
 ) -> Outcome {
-    if let Some(pw) = &spec.password {
-        match handle.authenticate_password(&spec.user, pw.clone()).await {
+    // The `password` method has no prompt of its own, so a trigger is matched
+    // against the one OpenSSH prints for it.
+    let openssh_prompt = format!("{}@{}'s password: ", spec.user, spec.host);
+    let from_trigger = auto
+        .answer(&[openssh_prompt.as_str()])
+        .and_then(|mut answers| answers.pop());
+    for pw in spec.password.iter().cloned().chain(from_trigger) {
+        match handle.authenticate_password(&spec.user, pw).await {
             Ok(AuthResult::Success) => return Outcome::Authenticated,
             Ok(AuthResult::Failure { .. }) => {}
             Err(e) => return failed(format!("password auth error: {e}")),
@@ -991,6 +1003,7 @@ async fn try_keyboard_interactive(
     handle: &mut Handle<ClientHandler>,
     spec: &NativeSshSpec,
     broker: &Arc<PromptBroker>,
+    auto: &mut AutoAnswers,
 ) -> Outcome {
     let mut resp = match handle
         .authenticate_keyboard_interactive_start(&spec.user, None)
@@ -1023,8 +1036,12 @@ async fn try_keyboard_interactive(
                 // Start the request over instead, with the stored password
                 // now spent, so the next round reaches the prompt.
                 if should_retry_ki(last_source, &remaining_methods) {
-                    stored_password_used = true;
-                    stored_password_rejected = true;
+                    // A trigger's answer is spent the moment it is given, so
+                    // only the stored password needs retiring here.
+                    if last_source == KiAnswerSource::Stored {
+                        stored_password_used = true;
+                        stored_password_rejected = true;
+                    }
                     last_source = KiAnswerSource::Nothing;
                     resp = match handle
                         .authenticate_keyboard_interactive_start(&spec.user, None)
@@ -1060,7 +1077,7 @@ async fn try_keyboard_interactive(
                 // turned the stored password down, exactly as a failed request
                 // that had to be restarted has.
                 stored_password_rejected |= last_source == KiAnswerSource::Stored;
-                let round = match collect_ki_answers(
+                let asked = collect_ki_answers(
                     spec,
                     broker,
                     &name,
@@ -1068,11 +1085,17 @@ async fn try_keyboard_interactive(
                     &prompts,
                     !stored_password_used,
                     stored_password_rejected,
-                )
-                .await
-                {
-                    Some(a) => a,
-                    None => return Outcome::Declined,
+                );
+                let texts: Vec<&str> = prompts.iter().map(|p| p.prompt.as_str()).collect();
+                let round = match auto.answer(&texts) {
+                    Some(answers) => KiRound {
+                        answers,
+                        source: KiAnswerSource::Trigger,
+                    },
+                    None => match asked.await {
+                        Some(a) => a,
+                        None => return Outcome::Declined,
+                    },
                 };
                 // Only a round that actually sent the stored password spends
                 // it. Marking it spent for every round refused it to an
@@ -1101,6 +1124,8 @@ enum KiAnswerSource {
     /// asked anything.
     Nothing,
     Stored,
+    /// One of the user's triggers matched every prompt of the round.
+    Trigger,
     Typed,
 }
 
@@ -1110,20 +1135,22 @@ struct KiRound {
 }
 
 /// A rejection is only worth a second request when the round the server turned
-/// down was answered from the keychain: nobody has been asked anything yet, so
-/// the attempt has not actually been spent. An answer the user typed is their
-/// answer, and re-asking for it in a loop is what a rejecting server would
-/// like us to do.
+/// down was answered from the keychain or by a trigger: nobody has been asked
+/// anything yet, so the attempt has not actually been spent. An answer the
+/// user typed is their answer, and re-asking for it in a loop is what a
+/// rejecting server would like us to do.
 ///
 /// An empty `remaining_methods` is read as "the server did not say" and left
 /// retryable, which is how `try_gssapi` above reads it too. The retry cannot
-/// run away: it is reached only from `KiAnswerSource::Stored`, and the restart
-/// spends the stored password, so no second restart can ever qualify — and the
-/// round counter it shares with the info-request loop caps the whole method
-/// either way.
+/// run away: the restart spends the stored password and a trigger answers
+/// once per attempt, so each can qualify only as often as there are answers to
+/// spend — and the round counter it shares with the info-request loop caps the
+/// whole method either way.
 fn should_retry_ki(last_source: KiAnswerSource, remaining: &MethodSet) -> bool {
-    last_source == KiAnswerSource::Stored
-        && (remaining.is_empty() || remaining.contains(&MethodKind::KeyboardInteractive))
+    matches!(
+        last_source,
+        KiAnswerSource::Stored | KiAnswerSource::Trigger
+    ) && (remaining.is_empty() || remaining.contains(&MethodKind::KeyboardInteractive))
 }
 
 /// "keyboard-interactive rejected" answered for three different situations,
@@ -1136,6 +1163,9 @@ fn ki_rejection_reason(last_source: KiAnswerSource, stored_rejected: bool) -> St
         KiAnswerSource::Typed => "keyboard-interactive: your answer was rejected".to_string(),
         KiAnswerSource::Stored => {
             "keyboard-interactive: the stored password was rejected".to_string()
+        }
+        KiAnswerSource::Trigger => {
+            "keyboard-interactive: a trigger's answer was rejected".to_string()
         }
         KiAnswerSource::Nothing if stored_rejected => {
             "keyboard-interactive: the stored password was rejected".to_string()
@@ -1189,6 +1219,54 @@ async fn collect_ki_answers(
         answers,
         source: KiAnswerSource::Typed,
     })
+}
+
+/// The user's triggers, answering the questions a server asks while logging
+/// in. Each answers at most once per attempt: a second ask for the same thing
+/// means the first answer was wrong, and that one goes to the user.
+struct AutoAnswers {
+    rules: Vec<(regex::Regex, String)>,
+    spent: Vec<bool>,
+}
+
+impl AutoAnswers {
+    fn new(answers: &[AuthAnswer]) -> Self {
+        let rules: Vec<_> = answers
+            .iter()
+            .filter_map(|a| Some((regex::Regex::new(&a.regex).ok()?, a.text.clone())))
+            .collect();
+        Self {
+            spent: vec![false; rules.len()],
+            rules,
+        }
+    }
+
+    /// An answer for every prompt, or nothing: a round is answered whole.
+    ///
+    /// A trigger is written for a terminal, where it sees the line the cursor
+    /// is on and types text that ends in Enter. So a prompt is matched on its
+    /// last line, and the Enter is dropped from what is sent.
+    fn answer(&mut self, prompts: &[&str]) -> Option<Vec<String>> {
+        let mut spent = self.spent.clone();
+        let mut answers = Vec::with_capacity(prompts.len());
+        for prompt in prompts {
+            let line = prompt.rsplit('\n').next().unwrap_or(prompt);
+            let ix =
+                (0..self.rules.len()).find(|&i| !spent[i] && self.rules[i].0.is_match(line))?;
+            spent[ix] = true;
+            let text = &self.rules[ix].1;
+            let text = text
+                .strip_suffix("\r\n")
+                .or_else(|| text.strip_suffix(['\n', '\r']))
+                .unwrap_or(text);
+            answers.push(text.to_string());
+        }
+        if answers.is_empty() {
+            return None;
+        }
+        self.spent = spent;
+        Some(answers)
+    }
 }
 
 fn rsa_hash_alg(algorithm: &Algorithm) -> Option<HashAlg> {
@@ -1419,11 +1497,12 @@ mod tests {
     }
 
     #[test]
-    fn only_a_stored_answer_earns_a_second_keyboard_interactive_request() {
+    fn only_an_unasked_answer_earns_a_second_keyboard_interactive_request() {
         let offers = MethodSet::from(&[MethodKind::KeyboardInteractive][..]);
 
         // Nobody was asked anything, so nothing has been spent yet.
         assert!(should_retry_ki(KiAnswerSource::Stored, &offers));
+        assert!(should_retry_ki(KiAnswerSource::Trigger, &offers));
 
         // The user answered and was turned down; asking them again in a loop
         // is what a rejecting server would like us to do.
@@ -1761,5 +1840,107 @@ mod tests {
             round.reason(SshAuthMode::Auto, true),
             "public-key auth error with /home/me/.ssh/id_ed25519: connection lost"
         );
+    }
+
+    fn answer(regex: &str, text: &str) -> AuthAnswer {
+        AuthAnswer {
+            regex: regex.into(),
+            text: text.into(),
+        }
+    }
+
+    #[test]
+    fn a_trigger_answers_a_prompt_on_its_last_line_without_the_enter() {
+        use crate::daemon::ssh::test_support::DUO_PROMPT;
+        let mut auto = AutoAnswers::new(&[
+            answer(r"^Passcode or option \(1-\d\): $", "1\n"),
+            answer("[Pp]assword: $", "hunter2\r"),
+        ]);
+
+        // A trigger is anchored to the line the cursor would be on, so the
+        // menu above the question must not get in the way of `^`.
+        assert_eq!(auto.answer(&[DUO_PROMPT]), Some(vec!["1".to_string()]));
+        assert_eq!(
+            auto.answer(&["(deploy@login) Password: "]),
+            Some(vec!["hunter2".to_string()])
+        );
+    }
+
+    #[test]
+    fn a_trigger_answers_once_and_a_round_is_answered_whole_or_not_at_all() {
+        let mut auto = AutoAnswers::new(&[answer("Password: $", "hunter2\n")]);
+
+        // Two prompts cannot share one trigger, and the miss must not spend it.
+        assert_eq!(auto.answer(&["Password: ", "Password: "]), None);
+        assert_eq!(auto.answer(&["Password: ", "Token: "]), None);
+        assert_eq!(
+            auto.answer(&["Password: "]),
+            Some(vec!["hunter2".to_string()])
+        );
+        // Asked again, the first answer was wrong: that one is the user's.
+        assert_eq!(auto.answer(&["Password: "]), None);
+
+        // A pattern that does not compile is dropped, not fatal.
+        let mut broken = AutoAnswers::new(&[answer("(", "x"), answer("ok", "y")]);
+        assert_eq!(broken.answer(&["ok"]), Some(vec!["y".to_string()]));
+        assert_eq!(AutoAnswers::new(&[]).answer(&[]), None);
+    }
+
+    #[test]
+    fn triggers_log_in_through_a_password_and_a_second_factor_unasked() {
+        use crate::daemon::ssh::test_support::TwoFactorFake;
+        runtime().block_on(async {
+            let mut fake = TwoFactorFake::connect("hunter2").await;
+            fake.spec.auth_answers = vec![
+                answer("Password: $", "hunter2\n"),
+                answer(r"Passcode or option \(1-\d\): $", "1\n"),
+            ];
+            let (seen, broker) = scripted_broker(vec![]);
+
+            authenticate(&mut fake.handle, &fake.spec, &broker)
+                .await
+                .expect("both answers are right");
+
+            assert!(seen.lock().unwrap().is_empty(), "nobody had to be asked");
+            assert_eq!(fake.answers(), ["hunter2", "1"]);
+        });
+    }
+
+    /// A trigger holding a stale password must cost one attempt, not one per
+    /// round: accounts lock on repeated failures.
+    #[test]
+    fn a_trigger_the_server_rejects_is_not_sent_twice_and_the_user_is_asked() {
+        use crate::daemon::ssh::test_support::TwoFactorFake;
+        runtime().block_on(async {
+            let mut fake = TwoFactorFake::connect("hunter2").await;
+            fake.spec.auth_answers = vec![
+                answer("Password: $", "stale\n"),
+                answer(r"Passcode or option \(1-\d\): $", "1\n"),
+            ];
+            let (seen, broker) = scripted_broker(vec![AuthResponse::Secret("hunter2".into())]);
+
+            authenticate(&mut fake.handle, &fake.spec, &broker)
+                .await
+                .expect("the typed password and the second-factor trigger get in");
+
+            assert_eq!(seen.lock().unwrap().as_slice(), ["keyboard-interactive"]);
+            assert_eq!(fake.answers(), ["stale", "hunter2", "1"]);
+        });
+    }
+
+    #[test]
+    fn a_trigger_answers_the_password_method_under_the_prompt_openssh_prints() {
+        runtime().block_on(async {
+            let mut fake = PasswordFake::connect("hunter2").await;
+            fake.spec.auth_answers = vec![answer("'s password: $", "hunter2\n")];
+            let (seen, broker) = scripted_broker(vec![]);
+
+            authenticate(&mut fake.handle, &fake.spec, &broker)
+                .await
+                .expect("the trigger's password is the right one");
+
+            assert!(seen.lock().unwrap().is_empty());
+            assert_eq!(fake.password_attempts(), 1);
+        });
     }
 }
