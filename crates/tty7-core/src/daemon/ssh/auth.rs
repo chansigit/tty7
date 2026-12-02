@@ -38,6 +38,11 @@ pub async fn authenticate(
     let mut last_reason: Option<String> = None;
     let mut attempted = false;
     let mut auto = AutoAnswers::new(&spec.auth_answers);
+    log::info!(
+        "ssh login to {}: the server offers {remaining:?}; {} trigger(s) can answer",
+        spec.host,
+        auto.rules.len()
+    );
 
     for family in method_order(spec.auth_mode) {
         if !remaining.is_empty() && !remaining.contains(&family) {
@@ -972,6 +977,18 @@ async fn try_password(
     for pw in spec.password.iter().cloned().chain(from_trigger) {
         match handle.authenticate_password(&spec.user, pw).await {
             Ok(AuthResult::Success) => return Outcome::Authenticated,
+            // Either the server said so outright, or it simply stopped
+            // offering `password`: both mean another password has nowhere to
+            // go, so there is nothing to put a sheet up for.
+            Ok(AuthResult::Failure {
+                remaining_methods,
+                partial_success,
+            }) if partial_success
+                || !(remaining_methods.is_empty()
+                    || remaining_methods.contains(&MethodKind::Password)) =>
+            {
+                return accepted_so_far(remaining_methods);
+            }
             Ok(AuthResult::Failure { .. }) => {}
             Err(e) => return failed(format!("password auth error: {e}")),
         }
@@ -990,12 +1007,26 @@ async fn try_password(
     match handle.authenticate_password(&spec.user, pw).await {
         Ok(AuthResult::Success) => Outcome::Authenticated,
         Ok(AuthResult::Failure {
+            remaining_methods,
+            partial_success: true,
+        }) => accepted_so_far(remaining_methods),
+        Ok(AuthResult::Failure {
             remaining_methods, ..
         }) => Outcome::Failed {
             remaining_methods: Some(remaining_methods),
             reason: Some("password rejected".to_string()),
         },
         Err(e) => failed(format!("password auth error: {e}")),
+    }
+}
+
+/// The server took the password and wants a second factor on top of it. That
+/// is not a rejection: asking for the password again would put a sheet up for
+/// a secret the server already has, and it would no longer accept the answer.
+fn accepted_so_far(remaining_methods: MethodSet) -> Outcome {
+    Outcome::Failed {
+        remaining_methods: Some(remaining_methods),
+        reason: None,
     }
 }
 
@@ -1088,14 +1119,21 @@ async fn try_keyboard_interactive(
                 );
                 let texts: Vec<&str> = prompts.iter().map(|p| p.prompt.as_str()).collect();
                 let round = match auto.answer(&texts) {
-                    Some(answers) => KiRound {
-                        answers,
-                        source: KiAnswerSource::Trigger,
-                    },
-                    None => match asked.await {
-                        Some(a) => a,
-                        None => return Outcome::Declined,
-                    },
+                    Some(answers) => {
+                        log::info!("ssh login: a trigger answered {} prompt(s)", texts.len());
+                        KiRound {
+                            answers,
+                            source: KiAnswerSource::Trigger,
+                        }
+                    }
+                    None => {
+                        let ends: Vec<&str> = texts.iter().map(|t| last_line(t)).collect();
+                        log::info!("ssh login: no trigger for prompt(s) ending {ends:?}");
+                        match asked.await {
+                            Some(a) => a,
+                            None => return Outcome::Declined,
+                        }
+                    }
                 };
                 // Only a round that actually sent the stored password spends
                 // it. Marking it spent for every round refused it to an
@@ -1250,7 +1288,7 @@ impl AutoAnswers {
         let mut spent = self.spent.clone();
         let mut answers = Vec::with_capacity(prompts.len());
         for prompt in prompts {
-            let line = prompt.rsplit('\n').next().unwrap_or(prompt);
+            let line = last_line(prompt);
             let ix =
                 (0..self.rules.len()).find(|&i| !spent[i] && self.rules[i].0.is_match(line))?;
             spent[ix] = true;
@@ -1267,6 +1305,13 @@ impl AutoAnswers {
         self.spent = spent;
         Some(answers)
     }
+}
+
+/// The line of a prompt the cursor would be waiting on. Trailing blank lines
+/// are not it.
+fn last_line(prompt: &str) -> &str {
+    let prompt = prompt.trim_end_matches(['\n', '\r']);
+    prompt.rsplit('\n').next().unwrap_or(prompt)
 }
 
 fn rsa_hash_alg(algorithm: &Algorithm) -> Option<HashAlg> {
@@ -1942,5 +1987,36 @@ mod tests {
             assert!(seen.lock().unwrap().is_empty());
             assert_eq!(fake.password_attempts(), 1);
         });
+    }
+
+    /// A host that wants a password and then a second factor answers the
+    /// password with a failure that names the next method. That used to read
+    /// as a rejection, so a stored or trigger-supplied password was followed
+    /// by a sheet asking for the password the server had just taken.
+    #[test]
+    fn a_password_taken_as_a_first_factor_moves_on_to_the_second() {
+        use crate::daemon::ssh::test_support::TwoFactorFake;
+        runtime().block_on(async {
+            let mut fake = TwoFactorFake::connect_password_first("hunter2").await;
+            fake.spec.auth_answers = vec![
+                answer("'s password: $", "hunter2\n"),
+                answer(r"Passcode or option \(1-\d\): $", "1\n"),
+            ];
+            let (seen, broker) = scripted_broker(vec![]);
+
+            authenticate(&mut fake.handle, &fake.spec, &broker)
+                .await
+                .expect("both factors are answered by triggers");
+
+            assert!(seen.lock().unwrap().is_empty(), "nobody had to be asked");
+            assert_eq!(fake.answers(), ["hunter2", "1"]);
+        });
+    }
+
+    #[test]
+    fn a_prompt_is_matched_on_the_line_the_cursor_waits_on() {
+        assert_eq!(last_line("menu\n\nPasscode: "), "Passcode: ");
+        assert_eq!(last_line("Passcode: \r\n\n"), "Passcode: ");
+        assert_eq!(last_line(""), "");
     }
 }
