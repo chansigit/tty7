@@ -496,6 +496,11 @@ Enter a passcode or select one of the following options:\n\n \
 /// request, the way OpenSSH ends one.
 struct TwoFactorSshd {
     secret: String,
+    /// The password is its own `password` request rather than the first
+    /// keyboard-interactive round. russh's server always clears the "partial
+    /// success" flag, so the client learns it from `password` no longer being
+    /// offered.
+    password_first: bool,
     password_ok: bool,
     answers: Arc<std::sync::Mutex<Vec<String>>>,
 }
@@ -504,7 +509,21 @@ impl server::Handler for TwoFactorSshd {
     type Error = russh::Error;
 
     async fn auth_none(&mut self, _user: &str) -> Result<Auth, Self::Error> {
-        Ok(Self::reject())
+        Ok(self.reject_for_now())
+    }
+
+    async fn auth_password(&mut self, _user: &str, password: &str) -> Result<Auth, Self::Error> {
+        self.answers.lock().unwrap().push(password.to_string());
+        if !self.password_first || self.password_ok || password != self.secret {
+            return Ok(self.reject_for_now());
+        }
+        self.password_ok = true;
+        Ok(Auth::Reject {
+            proceed_with_methods: Some(russh::MethodSet::from(
+                &[russh::MethodKind::KeyboardInteractive][..],
+            )),
+            partial_success: true,
+        })
     }
 
     async fn auth_keyboard_interactive<'a>(
@@ -514,6 +533,12 @@ impl server::Handler for TwoFactorSshd {
         response: Option<russh::server::Response<'a>>,
     ) -> Result<Auth, Self::Error> {
         let Some(response) = response else {
+            if self.password_first {
+                return Ok(match self.password_ok {
+                    true => Self::second_factor(),
+                    false => self.reject_for_now(),
+                });
+            }
             self.password_ok = false;
             return Ok(Auth::Partial {
                 name: "".into(),
@@ -531,11 +556,7 @@ impl server::Handler for TwoFactorSshd {
                 return Ok(Self::reject());
             }
             self.password_ok = true;
-            return Ok(Auth::Partial {
-                name: "".into(),
-                instructions: "".into(),
-                prompts: vec![(DUO_PROMPT.into(), true)].into(),
-            });
+            return Ok(Self::second_factor());
         }
         match answer.as_str() {
             "1" => Ok(Auth::Accept),
@@ -545,6 +566,27 @@ impl server::Handler for TwoFactorSshd {
 }
 
 impl TwoFactorSshd {
+    fn second_factor() -> Auth {
+        Auth::Partial {
+            name: "".into(),
+            instructions: "".into(),
+            prompts: vec![(DUO_PROMPT.into(), true)].into(),
+        }
+    }
+
+    /// What is still open: the password alone until it has been given.
+    fn reject_for_now(&self) -> Auth {
+        match self.password_first && !self.password_ok {
+            true => Auth::Reject {
+                proceed_with_methods: Some(russh::MethodSet::from(
+                    &[russh::MethodKind::Password][..],
+                )),
+                partial_success: false,
+            },
+            false => Self::reject(),
+        }
+    }
+
     fn reject() -> Auth {
         Auth::Reject {
             proceed_with_methods: Some(russh::MethodSet::from(
@@ -564,9 +606,20 @@ pub(crate) struct TwoFactorFake {
 
 impl TwoFactorFake {
     pub(crate) async fn connect(secret: &str) -> TwoFactorFake {
+        Self::connect_as(secret, false).await
+    }
+
+    /// The same two factors, with the password asked for by the `password`
+    /// method and only the second factor by `keyboard-interactive`.
+    pub(crate) async fn connect_password_first(secret: &str) -> TwoFactorFake {
+        Self::connect_as(secret, true).await
+    }
+
+    async fn connect_as(secret: &str, password_first: bool) -> TwoFactorFake {
         let answers = Arc::new(std::sync::Mutex::new(Vec::new()));
         let (handle, spec) = park_client(TwoFactorSshd {
             secret: secret.to_string(),
+            password_first,
             password_ok: false,
             answers: Arc::clone(&answers),
         })
