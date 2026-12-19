@@ -452,6 +452,7 @@ fn run_daemon_inner() -> anyhow::Result<()> {
         log::warn!("could not capture daemon stderr: {e}");
     }
     log::info!("daemon starting; version={}", env!("CARGO_PKG_VERSION"));
+    crate::core::kerberos::spawn_keeper();
 
     #[cfg(unix)]
     if let Some(inheritance) = crate::daemon::handoff::requested() {

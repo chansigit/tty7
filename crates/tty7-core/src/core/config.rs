@@ -213,6 +213,16 @@ pub struct Config {
     #[serde(default, deserialize_with = "de_lenient")]
     pub triggers: Vec<Trigger>,
 
+    /// A Kerberos principal (`user@REALM`) whose ticket tty7 keeps valid, for
+    /// hosts that log in with GSSAPI. Empty leaves tickets alone. See
+    /// [`crate::core::kerberos`].
+    pub kerberos_principal: String,
+
+    /// Minutes an SSH connection is kept open after the last pane on it
+    /// closes, so the next pane to that host does not log in again. `0` hangs
+    /// up with the last pane.
+    pub ssh_keep_idle_connection_minutes: u32,
+
     pub link_url: bool,
     /// What a clicked file link opens in. `None` means the key predates this
     /// setting; [`Config::sanitize`] resolves it, and every reader should go
@@ -849,6 +859,8 @@ impl Default for Config {
             shell: None,
             custom_shells: Vec::new(),
             triggers: Vec::new(),
+            kerberos_principal: String::new(),
+            ssh_keep_idle_connection_minutes: 0,
             link_url: true,
             link_file_open: Some(LinkFileOpen::Internal),
             link_file_command: None,
