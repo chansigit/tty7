@@ -108,6 +108,45 @@ impl ConnPool {
 
 type ConnSlot = Arc<tokio::sync::Mutex<ConnPool>>;
 
+/// How often a held connection is looked at.
+const IDLE_TICK: Duration = Duration::from_secs(15);
+
+/// Keep a connection open for `keep` after its last user lets go of it, the
+/// way OpenSSH's `ControlPersist` does.
+///
+/// The pool only points at a connection weakly, so closing the last pane on a
+/// host hangs up, and the next pane logs in from scratch: password, second
+/// factor and all. This holds the one strong reference that outlives the
+/// panes. While it does, the pool still finds the connection and a new pane
+/// rides it.
+async fn hold_while_idle(conn: Arc<SshConnection>, keep: Duration) {
+    let mut idle = Duration::ZERO;
+    loop {
+        tokio::time::sleep(IDLE_TICK).await;
+        if !conn.is_alive() {
+            return;
+        }
+        // Ours is the only reference left when nothing is using the link.
+        match idle_after_tick(idle, Arc::strong_count(&conn) > 1, keep) {
+            Some(next) => idle = next,
+            None => {
+                log::info!("ssh: closing a connection that sat unused for {keep:?}");
+                return;
+            }
+        }
+    }
+}
+
+/// How long the link has now been unused, or `None` once that is long enough
+/// to let it go.
+fn idle_after_tick(idle: Duration, in_use: bool, keep: Duration) -> Option<Duration> {
+    if in_use {
+        return Some(Duration::ZERO);
+    }
+    let idle = idle + IDLE_TICK;
+    (idle < keep).then_some(idle)
+}
+
 /// How many times one open goes back to the cache after a connection turned
 /// out to be full. Each refusal takes that connection out of rotation for a
 /// while, so this only bounds a pathological server, not ordinary use.
@@ -784,6 +823,14 @@ impl SshManager {
             let conn = SshConnection::new(handle, key, remote_forwards);
             if let Some(guard) = guard.as_mut() {
                 guard.add(&conn);
+                let keep = Duration::from_secs(
+                    60 * u64::from(
+                        crate::core::config::Config::load().ssh_keep_idle_connection_minutes,
+                    ),
+                );
+                if !keep.is_zero() {
+                    self.runtime.spawn(hold_while_idle(conn.clone(), keep));
+                }
             }
             Ok((conn, false))
         })
@@ -1310,5 +1357,21 @@ mod tests {
         let quiet = declining_broker(Arc::clone(&fresh));
         quiet.banner("welcome".into());
         assert_eq!(*fresh.lock().unwrap(), None);
+    }
+
+    #[test]
+    fn an_unused_connection_is_held_for_the_time_asked_and_no_longer() {
+        let keep = IDLE_TICK * 3;
+        // In use: the clock does not run, however long it has been.
+        assert_eq!(
+            idle_after_tick(IDLE_TICK * 2, true, keep),
+            Some(Duration::ZERO)
+        );
+        assert_eq!(
+            idle_after_tick(Duration::ZERO, false, keep),
+            Some(IDLE_TICK)
+        );
+        assert_eq!(idle_after_tick(IDLE_TICK, false, keep), Some(IDLE_TICK * 2));
+        assert_eq!(idle_after_tick(IDLE_TICK * 2, false, keep), None);
     }
 }
