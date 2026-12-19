@@ -259,6 +259,7 @@ async fn try_gssapi(handle: &mut Handle<ClientHandler>, spec: &NativeSshSpec) ->
         use libgssapi::name::Name;
         use libgssapi::oid::{GSS_MECH_KRB5, GSS_NT_HOSTBASED_SERVICE};
 
+        ensure_kerberos_ticket().await;
         let service_hosts = gssapi_service_hosts(&spec.host).await;
         let mut tried = Vec::new();
         let mut errors = Vec::new();
@@ -330,6 +331,17 @@ async fn try_gssapi(handle: &mut Handle<ClientHandler>, spec: &NativeSshSpec) ->
     }
 }
 
+/// Get a ticket first if the user asked for theirs to be kept and it has run
+/// out, so a login is never the moment they find out.
+#[cfg(all(unix, feature = "gssapi"))]
+async fn ensure_kerberos_ticket() {
+    let _ = tokio::task::spawn_blocking(|| {
+        let principal = crate::core::config::Config::load().kerberos_principal;
+        crate::core::kerberos::ensure_ticket(&principal);
+    })
+    .await;
+}
+
 #[cfg(all(unix, feature = "gssapi"))]
 async fn gssapi_service_hosts(host: &str) -> Vec<String> {
     let host = host.to_string();
@@ -341,24 +353,52 @@ async fn gssapi_service_hosts(host: &str) -> Vec<String> {
 
 #[cfg(all(unix, feature = "gssapi"))]
 fn gssapi_service_hosts_blocking(host: &str) -> Vec<String> {
-    gssapi_service_hosts_with_lookup(host, reverse_lookup_addr)
+    use std::net::ToSocketAddrs as _;
+    gssapi_service_hosts_with_lookup(
+        host,
+        |name| {
+            (name, 0)
+                .to_socket_addrs()
+                .map(|addrs| addrs.map(|a| a.ip()).collect())
+                .unwrap_or_default()
+        },
+        reverse_lookup_addr,
+    )
 }
+
+/// How many names one login will ask a ticket for. Each wrong one is a failed
+/// attempt as far as the server's `MaxAuthTries` is concerned.
+#[cfg(unix)]
+#[cfg_attr(not(feature = "gssapi"), allow(dead_code))]
+const MAX_SERVICE_HOSTS: usize = 3;
 
 #[cfg(unix)]
 #[cfg_attr(not(feature = "gssapi"), allow(dead_code))]
 fn gssapi_service_hosts_with_lookup(
     host: &str,
-    reverse_lookup: impl FnOnce(IpAddr) -> Option<String>,
+    resolve: impl FnOnce(&str) -> Vec<IpAddr>,
+    reverse_lookup: impl Fn(IpAddr) -> Option<String>,
 ) -> Vec<String> {
-    let mut out = Vec::new();
-    out.push(host.to_string());
-    if let Ok(ip) = host.parse::<IpAddr>()
-        && let Some(name) = reverse_lookup(ip).map(|name| name.trim_end_matches('.').to_string())
-        && !name.is_empty()
-    {
-        out.push(name);
+    // The name as written goes first. A name that is an alias for a pool of
+    // machines (a round-robin login address) is in nobody's keytab, though:
+    // the node that answers only takes a ticket for its own name, so the
+    // names its addresses reverse to are tried after it. The host key was
+    // already checked by the time this runs, so DNS is not what vouches for
+    // the server here.
+    let addrs = match host.parse::<IpAddr>() {
+        Ok(ip) => vec![ip],
+        Err(_) => resolve(host),
+    };
+    let mut out = vec![host.to_string()];
+    for ip in addrs {
+        if let Some(name) = reverse_lookup(ip).map(|n| n.trim_end_matches('.').to_string())
+            && !name.is_empty()
+            && !out.contains(&name)
+        {
+            out.push(name);
+        }
     }
-    out.dedup();
+    out.truncate(MAX_SERVICE_HOSTS);
     out
 }
 
@@ -1499,9 +1539,11 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn gssapi_service_hosts_keep_original_host_before_reverse_dns() {
-        let hosts = gssapi_service_hosts_with_lookup("10.37.108.28", |_| {
-            Some("n37-108-028.byted.org.".into())
-        });
+        let hosts = gssapi_service_hosts_with_lookup(
+            "10.37.108.28",
+            |_| panic!("an address needs no resolving"),
+            |_| Some("n37-108-028.byted.org.".into()),
+        );
         assert_eq!(
             hosts,
             vec![
@@ -1514,13 +1556,46 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn gssapi_service_hosts_dedup_reverse_dns() {
-        let hosts = gssapi_service_hosts_with_lookup("example.com", |_| {
-            panic!("non-ip hosts should not trigger reverse lookup")
-        });
+        let hosts = gssapi_service_hosts_with_lookup(
+            "example.com",
+            |_| Vec::new(),
+            |_| panic!("nothing resolved, so nothing to reverse"),
+        );
         assert_eq!(hosts, vec!["example.com".to_string()]);
 
-        let hosts = gssapi_service_hosts_with_lookup("10.0.0.1", |_| Some("10.0.0.1".into()));
+        let hosts = gssapi_service_hosts_with_lookup(
+            "10.0.0.1",
+            |_| Vec::new(),
+            |_| Some("10.0.0.1".into()),
+        );
         assert_eq!(hosts, vec!["10.0.0.1".to_string()]);
+    }
+
+    /// A round-robin login name is in no node's keytab: the node only takes a
+    /// ticket for the name its own address reverses to.
+    #[cfg(unix)]
+    #[test]
+    fn gssapi_service_hosts_follow_a_pool_name_to_the_nodes_behind_it() {
+        let a: IpAddr = "10.0.0.1".parse().unwrap();
+        let b: IpAddr = "10.0.0.2".parse().unwrap();
+        let hosts = gssapi_service_hosts_with_lookup(
+            "login.example.edu",
+            |_| vec![a, b, a],
+            |ip| {
+                Some(
+                    if ip == a {
+                        "ln01.example.edu."
+                    } else {
+                        "ln02.example.edu."
+                    }
+                    .into(),
+                )
+            },
+        );
+        assert_eq!(
+            hosts,
+            ["login.example.edu", "ln01.example.edu", "ln02.example.edu"]
+        );
     }
 
     fn spec_with(extra: &str) -> NativeSshSpec {
