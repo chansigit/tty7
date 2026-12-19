@@ -1404,6 +1404,7 @@ impl RemoteTerminal {
                                         &mut trigger_line,
                                     );
                                     for text in triggers.check(any.then_some(&*trigger_line)) {
+                                        log::info!("a trigger typed into a pane");
                                         proxy.send_event(AlacEvent::PtyWrite(text));
                                     }
                                 }
