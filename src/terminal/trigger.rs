@@ -43,8 +43,11 @@ impl TriggerSet {
         Self { rules }
     }
 
+    /// A pane's set, which [`config_changed`] keeps current from then on.
     pub fn shared(triggers: &[Trigger]) -> SharedTriggers {
-        Arc::new(RwLock::new(Arc::new(Self::compile(triggers))))
+        let shared = Arc::new(RwLock::new(Arc::new(Self::compile(triggers))));
+        PANES.add(&shared);
+        shared
     }
 
     pub fn is_empty(&self) -> bool {
@@ -73,6 +76,51 @@ pub fn set_auth_answers(triggers: &[Trigger]) {
 
 pub fn current_auth_answers() -> Vec<AuthAnswer> {
     AUTH_ANSWERS.read().map(|a| a.clone()).unwrap_or_default()
+}
+
+/// Every live pane's set, so a config change reaches all of them.
+///
+/// Handing the new config to panes one by one missed the ones the caller did
+/// not have in hand: panes of another window or workspace, and every pane when
+/// the change came from the config file rather than the settings page. A
+/// trigger added there did nothing until the pane was reopened.
+#[derive(Default)]
+struct Panes(std::sync::Mutex<Vec<std::sync::Weak<RwLock<Arc<TriggerSet>>>>>);
+
+static PANES: Panes = Panes(std::sync::Mutex::new(Vec::new()));
+
+impl Panes {
+    fn add(&self, shared: &SharedTriggers) {
+        let mut panes = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        panes.retain(|p| p.strong_count() > 0);
+        panes.push(Arc::downgrade(shared));
+    }
+
+    fn replace_all(&self, triggers: &[Trigger]) {
+        let set = Arc::new(TriggerSet::compile(triggers));
+        let panes = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        for pane in panes.iter().filter_map(std::sync::Weak::upgrade) {
+            if let Ok(mut current) = pane.write() {
+                *current = set.clone();
+            }
+        }
+    }
+}
+
+/// The config's triggers changed, however that happened: hand them to every
+/// open pane and to the SSH logins still to come.
+pub fn config_changed(triggers: &[Trigger]) {
+    // The config changes for every setting there is. Swapping the set re-arms
+    // every trigger, so one whose prompt is still on screen would answer it a
+    // second time: only do it when the triggers themselves are different.
+    static LAST: std::sync::Mutex<Option<Vec<Trigger>>> = std::sync::Mutex::new(None);
+    let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+    if last.as_deref() == Some(triggers) {
+        return;
+    }
+    *last = Some(triggers.to_vec());
+    PANES.replace_all(triggers);
+    set_auth_answers(triggers);
 }
 
 /// Swap in the triggers of a new config.
@@ -242,6 +290,29 @@ mod tests {
         let mut m = Matcher::new(TriggerSet::shared(triggers));
         assert_eq!(m.active(), triggers.iter().any(|t| t.enabled));
         m
+    }
+
+    #[test]
+    fn a_config_change_reaches_every_open_pane_and_forgets_closed_ones() {
+        let panes = Panes::default();
+        let pane = |triggers: &[Trigger]| {
+            let shared = Arc::new(RwLock::new(Arc::new(TriggerSet::compile(triggers))));
+            panes.add(&shared);
+            shared
+        };
+        let open = pane(&[]);
+        let closed = pane(&[]);
+        let mut m = Matcher::new(open.clone());
+        assert!(!m.active());
+        drop(closed);
+
+        panes.replace_all(&[trigger("Password: $", "hunter2\r")]);
+        assert!(m.active());
+        assert_eq!(m.check(Some("Password: ")), ["hunter2\r"]);
+
+        // The dead entry goes the next time a pane opens.
+        let _other = pane(&[]);
+        assert_eq!(panes.0.lock().unwrap().len(), 2);
     }
 
     #[test]
