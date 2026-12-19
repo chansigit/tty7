@@ -5,12 +5,13 @@
 //! thread right after a batch of output is fed to it.
 
 use std::sync::{Arc, RwLock};
+use std::time::{Duration, Instant};
 
 use alacritty_terminal::event::EventListener;
 use alacritty_terminal::grid::Dimensions as _;
 use alacritty_terminal::index::{Column, Line};
+use alacritty_terminal::term::Term;
 use alacritty_terminal::term::cell::Flags;
-use alacritty_terminal::term::{Term, TermMode};
 use regex::Regex;
 
 use crate::core::config::Trigger;
@@ -135,8 +136,28 @@ pub fn replace(shared: &SharedTriggers, triggers: &[Trigger]) {
 pub struct Matcher {
     shared: SharedTriggers,
     set: Arc<TriggerSet>,
-    fired: Vec<bool>,
+    fired: Vec<Fired>,
 }
+
+/// Where one trigger stands for the line it last matched.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Fired {
+    No,
+    /// Sent its text, and the line still matches.
+    Yes,
+    /// Sent its text, and the line stopped matching at this moment.
+    Gone(Instant),
+}
+
+/// How long a line must have stopped matching before the same trigger may
+/// answer it again.
+///
+/// The cursor does not only leave a prompt when the prompt is answered. A
+/// terminal multiplexer repaints its status line every few seconds, moving the
+/// cursor there and back, and a batch of output can end in the middle of that:
+/// the prompt reads as gone for an instant and then is back. Re-arming at once
+/// typed the password a second time, into whatever came after the prompt.
+const REARM_AFTER: Duration = Duration::from_millis(400);
 
 impl Matcher {
     pub fn new(shared: SharedTriggers) -> Self {
@@ -160,20 +181,37 @@ impl Matcher {
         };
         if !Arc::ptr_eq(&current, &self.set) {
             self.set = current.clone();
-            self.fired = vec![false; self.set.rules.len()];
+            self.fired = vec![Fired::No; self.set.rules.len()];
         }
     }
 
     /// The texts to send now, given the line before the cursor (`None` when
-    /// triggers don't apply, which also re-arms them all).
+    /// there is none).
     pub fn check(&mut self, line: Option<&str>) -> Vec<String> {
+        self.check_at(line, Instant::now())
+    }
+
+    fn check_at(&mut self, line: Option<&str>, now: Instant) -> Vec<String> {
         let mut out = Vec::new();
         for ((re, text), fired) in self.set.rules.iter().zip(&mut self.fired) {
             let matched = line.is_some_and(|l| re.is_match(l));
-            if matched && !*fired {
-                out.push(text.clone());
-            }
-            *fired = matched;
+            let gone_long_enough =
+                |since: Instant| now.saturating_duration_since(since) >= REARM_AFTER;
+            *fired = match (*fired, matched) {
+                (Fired::No, true) => {
+                    out.push(text.clone());
+                    Fired::Yes
+                }
+                (Fired::Gone(since), true) if gone_long_enough(since) => {
+                    out.push(text.clone());
+                    Fired::Yes
+                }
+                // Still there, or back after a flicker.
+                (_, true) => Fired::Yes,
+                (Fired::Yes, false) => Fired::Gone(now),
+                (Fired::Gone(since), false) if gone_long_enough(since) => Fired::No,
+                (state, false) => state,
+            };
         }
         out
     }
@@ -231,13 +269,14 @@ const MAX_WRAPPED_ROWS: i32 = 8;
 /// Writes the logical line up to the cursor into `out` and says whether there
 /// is any. A prompt that soft-wrapped is read from where it starts.
 ///
-/// Nothing is reported on the alternate screen: a full-screen program isn't a
-/// prompt. `out` is the caller's so that a batch doesn't cost an allocation.
+/// The alternate screen is read like any other: a shell inside tmux or screen
+/// lives there, and its prompts are as real as any. In a split, the row holds
+/// the neighbouring pane's text too, so a pattern anchored with `$` still
+/// finds a prompt and one anchored with `^` may not.
+///
+/// `out` is the caller's so that a batch doesn't cost an allocation.
 pub fn text_before_cursor<T: EventListener>(term: &Term<T>, out: &mut String) -> bool {
     out.clear();
-    if term.mode().contains(TermMode::ALT_SCREEN) {
-        return false;
-    }
     let grid = term.grid();
     let cursor = grid.cursor.point;
     let columns = grid.columns();
@@ -334,13 +373,38 @@ mod tests {
     #[test]
     fn fires_once_per_match_and_rearms_when_the_line_stops_matching() {
         let mut m = matcher(&[trigger(r"(?i)password:\s*$", "hunter2\r")]);
-        assert!(m.check(Some("ls")).is_empty());
-        assert_eq!(m.check(Some("Password: ")), ["hunter2\r"]);
+        let t = Instant::now();
+        let later = |ms| t + Duration::from_millis(ms);
+        assert!(m.check_at(Some("ls"), t).is_empty());
+        assert_eq!(m.check_at(Some("Password: "), t), ["hunter2\r"]);
         // More output with the same line on screen must not answer twice.
-        assert!(m.check(Some("Password: ")).is_empty());
+        assert!(m.check_at(Some("Password: "), later(10)).is_empty());
         // Enter was pressed: the cursor is on a fresh line.
-        assert!(m.check(None).is_empty());
-        assert_eq!(m.check(Some("Password: ")), ["hunter2\r"]);
+        assert!(m.check_at(None, later(20)).is_empty());
+        // The same prompt, asked again a while later, is a new question.
+        assert_eq!(m.check_at(Some("Password: "), later(2_000)), ["hunter2\r"]);
+    }
+
+    /// tmux repaints its status line with the cursor parked there for a
+    /// moment. A batch that ends mid-repaint shows the prompt gone and the
+    /// next shows it back: that is not a second prompt.
+    #[test]
+    fn a_prompt_that_only_flickered_away_is_not_answered_twice() {
+        let mut m = matcher(&[trigger("Password: $", "hunter2\r")]);
+        let t = Instant::now();
+        let later = |ms| t + Duration::from_millis(ms);
+        assert_eq!(m.check_at(Some("Password: "), t), ["hunter2\r"]);
+        assert!(
+            m.check_at(Some(" 0:bash  CPU:15%"), later(5_000))
+                .is_empty()
+        );
+        assert!(m.check_at(Some("Password: "), later(5_003)).is_empty());
+        // And again, however many times.
+        assert!(
+            m.check_at(Some(" 0:bash  CPU:16%"), later(10_000))
+                .is_empty()
+        );
+        assert!(m.check_at(Some("Password: "), later(10_002)).is_empty());
     }
 
     #[test]
@@ -405,8 +469,11 @@ mod tests {
     }
 
     #[test]
-    fn nothing_is_read_on_the_alternate_screen() {
-        assert_eq!(line_after(b"\x1b[?1049hPassword: "), None);
+    fn a_prompt_inside_a_full_screen_multiplexer_is_read_too() {
+        assert_eq!(
+            line_after(b"\x1b[?1049h\x1b[2;1HPassword: ").as_deref(),
+            Some("Password: ")
+        );
     }
 
     #[test]
